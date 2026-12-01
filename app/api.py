@@ -184,29 +184,12 @@ def create_app(store: Store | None = None) -> FastAPI:
     # ------------------------------------------------------------ Drill view
     @app.get("/api/v1/deletions")
     def list_deletions(st: Store = Depends(get_store)) -> dict[str, Any]:
-        """In-flight deletions and their blockers, for the drill dashboard."""
-        return {
-            "deleting_jobs": [
-                {
-                    "name": job["name"],
-                    "uid": job["uid"],
-                    "deletion_started_at": job["deletion_started_at"],
-                    "blockers": job["blockers"],
-                }
-                for job in st.list_jobs()
-                if job["state"] == "deleting"
-            ],
-            "deleting_configmaps": [
-                {
-                    "name": cm["name"],
-                    "uid": cm["uid"],
-                    "deletion_started_at": cm["deletion_started_at"],
-                    "pending_finalizers": cm["pending_finalizers"],
-                }
-                for cm in st.list_configmaps()
-                if cm["state"] == "deleting"
-            ],
-        }
+        """In-flight deletions and their blockers, for the drill dashboard.
+
+        Everything is read from a single committed snapshot, so Jobs, their
+        blockers and the ConfigMap list are mutually consistent.
+        """
+        return st.list_deletions()
 
     @app.post("/api/v1/admin/reconcile")
     def reconcile(st: Store = Depends(get_store)) -> dict[str, Any]:

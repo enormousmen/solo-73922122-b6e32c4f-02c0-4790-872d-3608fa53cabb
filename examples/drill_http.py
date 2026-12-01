@@ -71,6 +71,36 @@ def drill(base: str) -> None:
         "example.com/hold"
     ]
 
+    # A ConfigMap deleted on its own is listed by the same query, and the
+    # snapshot's blockers/finalizers agree everywhere.
+    _, lone = call(
+        base,
+        "POST",
+        f"{api}/configmaps",
+        {"name": "lone-settings", "finalizers": ["example.com/lone"]},
+    )
+    lone_uid = lone["configmap"]["uid"]
+    call(base, "DELETE", f"{api}/configmaps/lone-settings")
+    status, deletions = call(base, "GET", f"{api}/deletions")
+    assert status == 200
+    listed = {cm["uid"]: cm for cm in deletions["deleting_configmaps"]}
+    assert lone_uid in listed, deletions
+    assert listed[lone_uid]["pending_finalizers"] == ["example.com/lone"]
+    for job in deletions["deleting_jobs"]:
+        for blocker in job["blockers"]:
+            assert blocker["configmap_uid"] in listed, deletions
+            assert (
+                listed[blocker["configmap_uid"]]["pending_finalizers"]
+                == blocker["pending_finalizers"]
+            )
+    call(
+        base,
+        "POST",
+        f"{api}/configmaps/lone-settings/finalizers/complete",
+        {"finalizer": "example.com/lone", "uid": lone_uid},
+    )
+    assert call(base, "GET", f"{api}/configmaps/lone-settings")[0] == 404
+
     # A new owner is refused while the ConfigMap is deleting.
     call(base, "POST", f"{api}/jobs", {"name": "batch-c"})
     status, error = call(

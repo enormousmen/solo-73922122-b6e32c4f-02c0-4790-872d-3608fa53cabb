@@ -157,6 +157,31 @@ class Store:
         finally:
             conn.close()
 
+    @contextmanager
+    def _snapshot(self) -> Iterator[sqlite3.Connection]:
+        """One consistent, read-only view of the last committed state.
+
+        ``BEGIN`` (deferred) does not take the write lock, and in WAL mode a
+        reader never blocks a writer.  The snapshot is fixed by the first
+        statement and all later statements in the block see exactly that
+        committed state, even if another thread commits a mutation in
+        between.  Reads deliberately do not take the store-wide lock: an
+        in-progress list must not hold up finalizer confirmations or writes
+        to unrelated objects.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.OperationalError:
+                    pass
+        finally:
+            conn.close()
+
     @staticmethod
     def _event(
         conn: sqlite3.Connection,
@@ -473,7 +498,7 @@ class Store:
             )
 
     def list_jobs(self, include_deleted: bool = False) -> list[dict[str, Any]]:
-        with self._lock, self._tx() as conn:
+        with self._snapshot() as conn:
             where = "" if include_deleted else " WHERE deleted_at IS NULL"
             rows = conn.execute(f"SELECT * FROM jobs{where} ORDER BY name, uid").fetchall()
             return [self._job_view(conn, row) for row in rows]
@@ -481,7 +506,7 @@ class Store:
     def get_job(
         self, name: str, include_deleted: bool = False
     ) -> dict[str, Any]:
-        with self._lock, self._tx() as conn:
+        with self._snapshot() as conn:
             row = self._live_job_by_name(conn, name)
             if row is None and include_deleted:
                 row = conn.execute(
@@ -493,14 +518,14 @@ class Store:
             return self._job_view(conn, row)
 
     def get_job_by_uid(self, uid: str) -> dict[str, Any]:
-        with self._lock, self._tx() as conn:
+        with self._snapshot() as conn:
             row = self._job_by_uid(conn, uid)
             if row is None:
                 raise NotFound(f"no Job with UID {uid!r}", code="JOB_NOT_FOUND")
             return self._job_view(conn, row)
 
     def get_configmap_by_uid(self, uid: str) -> dict[str, Any]:
-        with self._lock, self._tx() as conn:
+        with self._snapshot() as conn:
             row = self._config_by_uid(conn, uid)
             if row is None:
                 raise NotFound(
@@ -583,7 +608,7 @@ class Store:
             )
 
     def list_configmaps(self, include_deleted: bool = False) -> list[dict[str, Any]]:
-        with self._lock, self._tx() as conn:
+        with self._snapshot() as conn:
             where = "" if include_deleted else " WHERE deleted_at IS NULL"
             rows = conn.execute(
                 f"SELECT * FROM configmaps{where} ORDER BY name, uid"
@@ -593,7 +618,7 @@ class Store:
     def get_configmap(
         self, name: str, include_deleted: bool = False
     ) -> dict[str, Any]:
-        with self._lock, self._tx() as conn:
+        with self._snapshot() as conn:
             row = self._live_config_by_name(conn, name)
             if row is None and include_deleted:
                 row = conn.execute(
@@ -812,6 +837,57 @@ class Store:
             return self._config_view(conn, cfg), counts
 
     # ------------------------------------------------------------- startup
+    def list_deletions(self) -> dict[str, list[dict[str, Any]]]:
+        """In-flight deletions and their blockers from one committed state.
+
+        Jobs, the ConfigMaps they reference, and independently deleting
+        ConfigMaps are all read inside a single snapshot, so a blocker can
+        never name a ConfigMap that the same response omits (or list a
+        finalizer that was already confirmed in between).
+
+        A ConfigMap is reported whenever it is in the ``deleting`` state --
+        including one deleted explicitly through ``DELETE /configmaps/{name}``
+        with no Job involved -- so every blocker named by a deleting Job is
+        backed by an entry in ``deleting_configmaps``.  Deleted tombstones are
+        never reported.
+        """
+        with self._snapshot() as conn:
+            deleting_jobs: list[dict[str, Any]] = []
+
+            for row in conn.execute(
+                "SELECT * FROM jobs WHERE deleted_at IS NULL"
+                " AND deletion_started_at IS NOT NULL ORDER BY name, uid"
+            ).fetchall():
+                job = self._job_view(conn, row)
+                deleting_jobs.append(
+                    {
+                        "name": job["name"],
+                        "uid": job["uid"],
+                        "deletion_started_at": job["deletion_started_at"],
+                        "blockers": job["blockers"],
+                    }
+                )
+
+            deleting_configmaps: list[dict[str, Any]] = []
+            for row in conn.execute(
+                "SELECT * FROM configmaps WHERE deleted_at IS NULL"
+                " AND deletion_started_at IS NOT NULL ORDER BY name, uid"
+            ).fetchall():
+                cm = self._config_view(conn, row)
+                deleting_configmaps.append(
+                    {
+                        "name": cm["name"],
+                        "uid": cm["uid"],
+                        "deletion_started_at": cm["deletion_started_at"],
+                        "pending_finalizers": cm["pending_finalizers"],
+                    }
+                )
+
+            return {
+                "deleting_jobs": deleting_jobs,
+                "deleting_configmaps": deleting_configmaps,
+            }
+
     def reconcile_all(self) -> dict[str, int]:
         """Resume any cleanup left in flight (called at application start)."""
         with self._lock, self._tx() as conn:
@@ -820,7 +896,7 @@ class Store:
     def list_events(
         self, limit: int = 100, subject_uid: str | None = None
     ) -> list[dict[str, Any]]:
-        with self._lock, self._tx() as conn:
+        with self._snapshot() as conn:
             if subject_uid:
                 rows = conn.execute(
                     "SELECT * FROM events WHERE subject_uid=?"

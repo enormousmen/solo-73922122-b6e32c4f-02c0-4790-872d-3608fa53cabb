@@ -48,7 +48,30 @@ curl -fsS -X DELETE "$API/jobs/$JOB_B" | show
 say "blocker query while $JOB_B waits"
 curl -fsS "$API/deletions" | show
 
-say "a new owner is refused while the ConfigMap is deleting"
+say "create a third ConfigMap that is deleted on its own (no Job)"
+LONE_NAME="lone-config-$RUN"
+LONE=$(curl -fsS -X POST "$API/configmaps" -H 'content-type: application/json' \
+  -d "{\"name\":\"$LONE_NAME\",\"finalizers\":[\"example.com/lone\"]}")
+LONE_UID=$(echo "$LONE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["configmap"]["uid"])')
+curl -fsS -X DELETE "$API/configmaps/$LONE_NAME" | show
+
+say "deletions query: both the blocked Job's ConfigMap and the standalone one"
+curl -fsS "$API/deletions" | python3 -c '
+import json, sys
+snap = json.load(sys.stdin)
+print(json.dumps(snap, indent=2))
+cms = {cm["uid"]: cm for cm in snap["deleting_configmaps"]}
+for job in snap["deleting_jobs"]:
+    for blocker in job["blockers"]:
+        assert blocker["configmap_uid"] in cms, "blocker missing from list"
+        assert cms[blocker["configmap_uid"]]["pending_finalizers"] == blocker["pending_finalizers"]
+print("snapshot consistent: every blocker is listed with the same finalizers")
+'
+post "configmaps/$LONE_NAME/finalizers/complete" \
+  "{\"finalizer\":\"example.com/lone\",\"uid\":\"$LONE_UID\"}" >/dev/null
+echo "$LONE_NAME: $(status "$API/configmaps/$LONE_NAME") (404 = fully reaped)"
+
+say "new owner is refused while the shared ConfigMap is deleting"
 post "jobs" "{\"name\":\"$JOB_C\"}" | show
 post "configmaps/$CM_NAME/owners" "{\"job_name\":\"$JOB_C\"}" | show
 
@@ -57,6 +80,9 @@ post "configmaps/$CM_NAME/finalizers/complete" \
   "{\"finalizer\":\"example.com/hold\",\"uid\":\"$CM_UID\"}" | show
 echo "$JOB_B job: $(status "$API/jobs/$JOB_B") (404 = fully reaped)"
 echo "$CM_NAME: $(status "$API/configmaps/$CM_NAME") (404 = fully reaped)"
+
+say "query started after the confirmation shows the cleanup"
+curl -fsS "$API/deletions" | show
 
 say "final deletion state"
 curl -fsS "$API/deletions" | show

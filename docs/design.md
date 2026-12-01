@@ -20,6 +20,9 @@
 | 有 finalizer 就等收尾确认 | 只有 finalizer 集合为空时 ConfigMap 才 tombstone；否则 Job 保持 `deleting` |
 | 待删 Job 等仍归属它的配置删完 | 第 3 步仅在 Job 无任何引用时才 tombstone |
 | 查询列出阻塞项 | `GET /api/v1/deletions`，Job 视图含 `blockers[]`（配置名/UID/状态/待确认 finalizer） |
+| 查询是单一已提交快照 | `Store.list_deletions()` 在一个只读事务（WAL 快照）里读取 Job、其阻塞配置和全部 deleting 配置；单独发起的配置删除同样列出 |
+| 读不阻塞写 | 读路径用 `BEGIN`（deferred）+ 独立连接，不取进程锁、不占写锁；读取清单期间 finalizer 确认与无关 Job 的写入可提交 |
+| 收尾后新查询可见 | 确认在 `BEGIN IMMEDIATE` 中提交并 reconcile，之后新查询从新快照读取，只见清理后的状态 |
 | 其他作业可照常操作 | 所有操作按对象独立；阻塞不持有全局锁、不阻塞其他 Job/ConfigMap |
 | 归属和收尾都按 UID 判定 | 引用以 UID 为键；`job_uid` / `configmap_uid` 为可选乐观守卫；finalizer 确认**必须**带 `uid` |
 | 同名重建不承接旧回收 | 重建获得新 UID 且初始 `active`；带旧 UID 的附加/删除/确认一律 `409 *_UID_MISMATCH` |
@@ -82,7 +85,7 @@ deleting 的 Job 拒绝 add_owner（无论目标是哪个配置）。
 | POST | `/api/v1/configmaps/{name}/finalizers` | 加 finalizer `{finalizer}` |
 | POST | `/api/v1/configmaps/{name}/finalizers/complete` | **收尾确认** `{finalizer, uid}`，uid 必填 |
 | DELETE | `/api/v1/configmaps/{name}?expected_uid=` | 显式发起配置删除 |
-| GET | `/api/v1/deletions` | 所有进行中删除及阻塞项 |
+| GET | `/api/v1/deletions` | 所有进行中删除及阻塞项；单快照读取，含单独删除的 ConfigMap |
 | POST | `/api/v1/admin/reconcile` | 手动跑一次清理（与启动时相同） |
 | GET | `/api/v1/events?limit=&subject_uid=` | 事件日志 |
 
@@ -128,6 +131,13 @@ curl -sX POST $API/configmaps/shared-settings/finalizers/complete \
 ```
 
 ## 6. 设计取舍
+
+- **查询即快照**：`GET /api/v1/deletions` 在一次只读事务里读取全部所需行。
+  WAL 模式下读不加写锁、也不取进程内 `RLock`，因此长时间读取不会挡住 finalizer
+  确认或无关 Job 的写入；读取清单期间提交的变更不会渗入本次响应，只会体现在
+  之后发起的查询中。`blockers[]` 中的每个 UID 必然出现在同响应的
+  `deleting_configmaps[]` 里，反之亦然，不会出现“阻塞项指向已消失配置”或两处
+  待确认 finalizer 不一致。
 
 - **删除请求同步返回**：前台删除语义下调用方关心“是否删完 / 还在等谁”，
   因此 `DELETE` 直接返回对象最终视图与阻塞项，而不是 202 + 轮询。
